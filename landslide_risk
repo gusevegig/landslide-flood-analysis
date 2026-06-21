@@ -1,0 +1,184 @@
+from qgis.core import (QgsRasterLayer, QgsProject, QgsColorRampShader,
+                       QgsSingleBandPseudoColorRenderer, QgsRasterShader)
+from qgis.analysis import QgsRasterCalculator, QgsRasterCalculatorEntry
+from PyQt5.QtGui import QColor
+import processing
+import os
+from osgeo import gdal
+import numpy as np
+from datetime import datetime
+
+# --- НАСТРОЙКИ ---
+full_dem_name = "FABDEM"              # Полный растр
+masked_dem_name = "FABDEM по маске"   # Слой-маска города
+output_risk_path = "C:/Geodata/landslide_risk_final.tif"  # Исходный (с NoData, для сравнения)
+# Бинарный растр с уникальным именем, чтобы не было конфликтов
+timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+output_binary_path = f"C:/Geodata/landslide_risk_final_0_1_{timestamp}.tif"
+# --- КОНЕЦ НАСТРОЕК ---
+
+# 1. Поиск слоёв
+layers_full = QgsProject.instance().mapLayersByName(full_dem_name)
+layers_mask = QgsProject.instance().mapLayersByName(masked_dem_name)
+
+if not layers_full or not layers_mask:
+    print("Ошибка: Проверьте наличие слоев FABDEM и FABDEM по маске!")
+else:
+    raw_dem = layers_full[0]
+    mask_layer = layers_mask[0]
+
+    print("Устраняем пиксельный шум: применяем сглаживание рельефа...")
+    temp_smooth_dem = os.path.join(os.getenv('TEMP', '/tmp'), "smooth_dem.tif")
+    processing.run("gdal:rastercalculator", {
+        'INPUT_A': raw_dem,
+        'BAND_A': 1,
+        'FORMULA': 'A',
+        'NO_DATA_VALUE': -9999,
+        'RTYPE': 5,
+        'EXTRA': '',
+        'OUTPUT': temp_smooth_dem
+    })
+
+    temp_gdal_slope = os.path.join(os.getenv('TEMP', '/tmp'), "gdal_slope.tif")
+    print("Вычисляем бесшумный уклон (Horn's method)...")
+    processing.run("gdal:slope", {
+        'INPUT': raw_dem,
+        'BAND': 1,
+        'SCALE': 1,
+        'AS_PERCENT': False,
+        'EDGES': True,
+        'ZEUS': False,
+        'EXTRA': '',
+        'OUTPUT': temp_gdal_slope
+    })
+
+    smooth_dem_layer = QgsRasterLayer(temp_smooth_dem, "smooth_dem")
+    slope_gdal_layer = QgsRasterLayer(temp_gdal_slope, "gdal_slope")
+
+    extent = smooth_dem_layer.extent()
+    width = smooth_dem_layer.width()
+    height = smooth_dem_layer.height()
+    pixel_size = smooth_dem_layer.rasterUnitsPerPixelX()
+    p = pixel_size
+    p2 = pixel_size ** 2
+
+    print("Вычисляем плавную кривизну поверхности...")
+    curvature_entry = QgsRasterCalculatorEntry()
+    curvature_entry.ref = 'dem@1'
+    curvature_entry.raster = smooth_dem_layer
+    curvature_entry.bandNumber = 1
+
+    curvature_base = (
+        f'- ( ((dx(dem@1)/{p})*(dx(dem@1)/{p})*(dxx(dem@1)/{p2}) + '
+        f'2*(dx(dem@1)/{p})*(dy(dem@1)/{p})*(dxy(dem@1)/{p2}) + '
+        f'(dy(dem@1)/{p})*(dy(dem@1)/{p})*(dyy(dem@1)/{p2})) / '
+        f'((dx(dem@1)/{p})*(dx(dem@1)/{p}) + (dy(dem@1)/{p})*(dy(dem@1)/{p})) * '
+        f'(1 + (dx(dem@1)/{p})*(dx(dem@1)/{p}) + (dy(dem@1)/{p})*(dy(dem@1)/{p}))^1.5 )'
+    )
+    curvature_expr = f'if({curvature_base} < -10, 0, {curvature_base})'
+
+    temp_curvature = os.path.join(os.getenv('TEMP', '/tmp'), "smooth_curvature.tif")
+    calc_curv = QgsRasterCalculator(curvature_expr, temp_curvature, 'GTiff', extent, width, height, [curvature_entry])
+    calc_curv.processCalculation()
+    curvature_layer = QgsRasterLayer(temp_curvature, "curvature")
+
+    print("Объединяем параметры в единый растр риска...")
+    risk_entries = []
+
+    entry_slope = QgsRasterCalculatorEntry()
+    entry_slope.ref = 'slope@1'
+    entry_slope.raster = slope_gdal_layer
+    entry_slope.bandNumber = 1
+    risk_entries.append(entry_slope)
+
+    entry_curv = QgsRasterCalculatorEntry()
+    entry_curv.ref = 'curvature@1'
+    entry_curv.raster = curvature_layer
+    entry_curv.bandNumber = 1
+    risk_entries.append(entry_curv)
+
+    risk_expression = '(((slope@1 > 12) AND (curvature@1 < -0.005)) OR ((slope@1 > 20) AND (curvature@1 < -0.01)))'
+    temp_global_risk = os.path.join(os.getenv('TEMP', '/tmp'), "global_risk.tif")
+    risk_calc = QgsRasterCalculator(risk_expression, temp_global_risk, 'GTiff', extent, width, height, risk_entries)
+    risk_calc.processCalculation()
+
+    # 5. Обрезка по маске города
+    print("Обрезаем готовый растр по границе города...")
+    output_dir = os.path.dirname(output_risk_path)
+    if output_dir and not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    processing.run("gdal:cliprasterbyextent", {
+        'INPUT': temp_global_risk,
+        'NODATA': 0,
+        'PROJWIN': mask_layer.extent(),
+        'OPTIONS': '',
+        'DATA_TYPE': 5,
+        'EXTRA': '',
+        'OUTPUT': output_risk_path
+    })
+
+    # 5.5. Создаём бинарный растр (0/1) без NoData
+    print("Создаём бинарный растр (0/1) без NoData...")
+    src_ds = gdal.Open(output_risk_path, gdal.GA_ReadOnly)
+    if src_ds:
+        band = src_ds.GetRasterBand(1)
+        arr = band.ReadAsArray()
+        ndv = band.GetNoDataValue()
+        geotrans = src_ds.GetGeoTransform()
+        proj = src_ds.GetProjection()
+        cols = src_ds.RasterXSize
+        rows = src_ds.RasterYSize
+        src_ds = None  # закрываем исходный
+
+        # Замена NoData на 0
+        if ndv is not None:
+            arr[arr == ndv] = 0
+        else:
+            arr[np.isnan(arr)] = 0
+
+        # Создаём новый файл (без удаления старых)
+        driver = gdal.GetDriverByName('GTiff')
+        out_ds = driver.Create(output_binary_path, cols, rows, 1, gdal.GDT_Float32)
+        out_ds.SetGeoTransform(geotrans)
+        out_ds.SetProjection(proj)
+        out_band = out_ds.GetRasterBand(1)
+        out_band.WriteArray(arr)
+        out_ds = None
+        print("Бинарный растр сохранён:", output_binary_path)
+    else:
+        print("Не удалось открыть исходный растр.")
+
+    # 6. Добавляем оба растра в QGIS (без дублирования)
+    # Исходный
+    if not QgsProject.instance().mapLayersByName("Риск (исходный)"):
+        orig_layer = QgsRasterLayer(output_risk_path, "Риск (исходный)")
+        if orig_layer.isValid():
+            orig_layer.setCrs(mask_layer.crs())
+            QgsProject.instance().addMapLayer(orig_layer)
+            print("Исходный растр добавлен.")
+    # Бинарный (имя слоя = имя файла без расширения)
+    bin_layer_name = os.path.splitext(os.path.basename(output_binary_path))[0]
+    if not QgsProject.instance().mapLayersByName(bin_layer_name):
+        bin_layer = QgsRasterLayer(output_binary_path, bin_layer_name)
+        if bin_layer.isValid():
+            bin_layer.setCrs(mask_layer.crs())
+            # Красивый стиль: 0 – прозрачный, 1 – красный
+            shader = QgsRasterShader()
+            color_ramp = QgsColorRampShader()
+            color_ramp.setClassificationMode(QgsColorRampShader.Continuous)
+            color_items = [
+                QgsColorRampShader.ColorRampItem(0.0, QColor(0, 0, 0, 0), "Нет риска"),
+                QgsColorRampShader.ColorRampItem(1.0, QColor(255, 0, 0, 140), "Оползневой риск")
+            ]
+            color_ramp.setColorRampItemList(color_items)
+            shader.setRasterShaderFunction(color_ramp)
+            renderer = QgsSingleBandPseudoColorRenderer(bin_layer.dataProvider(), 1, shader)
+            bin_layer.setRenderer(renderer)
+            bin_layer.triggerRepaint()
+            QgsProject.instance().addMapLayer(bin_layer)
+            print("Бинарный растр добавлен:", bin_layer_name)
+    else:
+        print("Бинарный слой уже существует, пропущено.")
+
+    print("ГОТОВО! Бинарный растр (0/1) готов к умножению. Исходный растр не тронут.")
