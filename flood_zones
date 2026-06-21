@@ -1,0 +1,84 @@
+# ========= НАСТРОЙКИ =========
+dem_layer_name = "FABDEM по маске"   # <-- Проверьте точное имя вашего слоя
+
+water_levels = [65.0, 68.3, 72.0]
+
+output_folder = "D:/FloodModel"   # Путь латиницей, без пробелов и русских букв
+# ===================================================
+# ===================================================
+
+import os
+import processing
+from qgis.core import QgsRasterLayer, QgsProject
+
+# Создаём папку, если её нет
+os.makedirs(output_folder, exist_ok=True)
+
+# Получаем слой DEM
+dem_layer = QgsProject.instance().mapLayersByName(dem_layer_name)
+if not dem_layer:
+    raise Exception(f"Слой '{dem_layer_name}' не найден. Проверьте имя.")
+dem_layer = dem_layer[0]
+
+# Путь к исходному растру DEM на диске
+dem_path = dem_layer.dataProvider().dataSourceUri()
+
+for wl in water_levels:
+    # Формируем имена файлов
+    wl_str = str(wl).replace(".", "_")   # 68.3 -> 68_3
+    water_const = os.path.join(output_folder, f"water_level_{wl_str}.tif")
+    diff_raster = os.path.join(output_folder, f"difference_{wl_str}.tif")
+    mask_raster = os.path.join(output_folder, f"flood_mask_{wl_str}.tif")
+    flood_poly = os.path.join(output_folder, f"flood_zone_{wl_str}.shp")
+
+    # 1. Построение растра водной поверхности (константа)
+    formula = f'{wl}'
+    processing.run("gdal:rastercalculator", {
+        'INPUT_A': dem_path,
+        'BAND_A': 1,
+        'INPUT_B': None,
+        'FORMULA': formula,
+        'OUTPUT': water_const,
+        'NO_DATA': -9999,
+        'RTYPE': 5   # Float32
+    })
+
+    # 2. Вычисление разницы water - DEM
+    diff_formula = f'A - B'
+    processing.run("gdal:rastercalculator", {
+        'INPUT_A': water_const,
+        'BAND_A': 1,
+        'INPUT_B': dem_path,
+        'BAND_B': 1,
+        'FORMULA': diff_formula,
+        'OUTPUT': diff_raster,
+        'NO_DATA': -9999,
+        'RTYPE': 5
+    })
+
+    # 3. Бинарная маска (разница > 0)
+    mask_formula = f'A > 0'
+    processing.run("gdal:rastercalculator", {
+        'INPUT_A': diff_raster,
+        'BAND_A': 1,
+        'INPUT_B': None,
+        'FORMULA': mask_formula,
+        'OUTPUT': mask_raster,
+        'NO_DATA': 0,
+        'RTYPE': 0   # Byte
+    })
+
+    # 4. Полигонизация маски
+    processing.run("gdal:polygonize", {
+        'INPUT': mask_raster,
+        'BAND': 1,
+        'FIELD': 'DN',
+        'EIGHT_CONNECTEDNESS': False,
+        'OUTPUT': flood_poly
+    })
+
+    # Добавляем результат на карту
+    result_layer = QgsVectorLayer(flood_poly, f"Flood zone {wl} m", "ogr")
+    QgsProject.instance().addMapLayer(result_layer)
+
+print("Готово! Все зоны затопления созданы и добавлены в проект.")
